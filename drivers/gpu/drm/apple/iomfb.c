@@ -583,6 +583,10 @@ static void iomfb_discard_pending(struct apple_dcp *dcp)
 	}
 }
 
+static void iomfb_backlight_start(struct apple_dcp *dcp,
+				  struct iomfb_transaction *transaction);
+static bool panel_trc_recover(struct apple_dcp *dcp);
+
 static void iomfb_queue_advance(struct apple_dcp *dcp)
 {
 	struct iomfb_transaction *transaction = dcp->iomfb.active;
@@ -599,6 +603,9 @@ static void iomfb_queue_advance(struct apple_dcp *dcp)
 		return;
 
 	if (transaction) {
+		/* Finish a failed colour handoff after ACK, before releasing its owner. */
+		if (dcp->panel_trc && panel_trc_recover(dcp))
+			return;
 		dcp->iomfb.active = NULL;
 		cancel_delayed_work(&dcp->iomfb.timeout);
 		if (transaction->brightness_only)
@@ -2578,6 +2585,8 @@ static void iomfb_v27_idle_method_done(struct apple_dcp *dcp, void *out, void *c
 	tx->requeue = true;
 }
 
+static bool panel_trc_blocks_replay(struct apple_dcp *dcp);
+
 static void iomfb_v27_idle_tx_start(struct apple_dcp *dcp,
 				    struct iomfb_transaction *transaction)
 {
@@ -2590,6 +2599,10 @@ static void iomfb_v27_idle_tx_start(struct apple_dcp *dcp,
 	};
 	unsigned long flags;
 	bool valid;
+
+	/* An old replay must not consume a half-programmed primary. */
+	if (panel_trc_blocks_replay(dcp))
+		return;
 
 	if (tx->blm_settle) {
 		spin_lock_irqsave(&dcp->v27_idle_lock, flags);
@@ -6119,12 +6132,15 @@ bool dcp_edr_live(struct platform_device *pdev)
 	return dcp_panel_edr_supported(platform_get_drvdata(pdev));
 }
 
+/* Share the existing block timeout between all registration queries. */
+#define DCP_IOMFB_BLOCK_TIMEOUT_MS	500U
 #define DCP_IOMFB_BLOCK_COLOR_CURVE	0x34U
 #define DCP_IOMFB_COLOR_CURVE_SIZE	0x290U
 #define DCP_IOMFB_COLOR_CURVE_VERSION	1U
 #define DCP_COLOR_CURVE_NONE		0U
 #define DCP_COLOR_CURVE_PARAMETRIC	4U
 #define DCP_COLOR_CURVE_PQ_ENCODE	6U
+#define DCP_COLOR_CURVE_PQ_DECODE	7U
 #define DCP_COLOR_CURVE_PARAMS		5U
 /* Curve slots. */
 #define DCP_COLOR_STAGE_LAYER		0U
@@ -6204,9 +6220,9 @@ static void dcp_block_rpc_wake_start(struct apple_dcp *dcp,
 	dcp_block_rpc_start(dcp, transaction);
 }
 
-static int dcp_block_call_flags(struct apple_dcp *dcp, enum dcpep_method method,
-				const void *in, u32 in_len, void *out,
-				u32 out_len, bool during_wake)
+static int dcp_block_call_timeout(struct apple_dcp *dcp, enum dcpep_method method,
+				  const void *in, u32 in_len, void *out, u32 out_len,
+				  bool during_wake, unsigned long timeout)
 {
 	struct dcp_block_rpc *rpc;
 	int ret;
@@ -6227,7 +6243,7 @@ static int dcp_block_call_flags(struct apple_dcp *dcp, enum dcpep_method method,
 	ret = iomfb_queue(dcp, &rpc->transaction);
 	if (ret)
 		dcp_block_rpc_release(&rpc->transaction);
-	else if (!wait_for_completion_timeout(&rpc->done, msecs_to_jiffies(500)))
+	else if (!wait_for_completion_timeout(&rpc->done, timeout))
 		ret = -ETIMEDOUT;
 	else if (!READ_ONCE(rpc->replied))
 		ret = -EIO;
@@ -6235,6 +6251,14 @@ static int dcp_block_call_flags(struct apple_dcp *dcp, enum dcpep_method method,
 		memcpy(out, rpc->buf + in_len, out_len);
 	kref_put(&rpc->ref, dcp_block_rpc_free);
 	return ret;
+}
+
+static int dcp_block_call_flags(struct apple_dcp *dcp, enum dcpep_method method,
+				const void *in, u32 in_len, void *out,
+				u32 out_len, bool during_wake)
+{
+	return dcp_block_call_timeout(dcp, method, in, in_len, out, out_len,
+				      during_wake, msecs_to_jiffies(DCP_IOMFB_BLOCK_TIMEOUT_MS));
 }
 
 static int dcp_block_call(struct apple_dcp *dcp, enum dcpep_method method,
@@ -6512,6 +6536,8 @@ static const u32 dcp_srgb_decode[DCP_COLOR_CURVE_PARAMS] = {
 	0x3d25aee6,	/* 0.04045 */
 };
 
+#include "iomfb-panel-input-v27.inc"
+
 /* Remove what dcp_set_pq_curves() wrote. */
 int dcp_clear_pq_curves(struct apple_dcp *dcp)
 {
@@ -6566,9 +6592,10 @@ int dcp_set_pq_curves(struct apple_dcp *dcp)
  * curve (version 1, non-zero type), clear it.  The firmware then uses the
  * surface's own EOTF; the panel's calibration is left alone.
  *
- * Done once per firmware session (dcp->panel_curve_checked), so a failing
- * call is not repeated on every frame.  Only queue pipes serialise the
- * calls against swaps, and only the 27.2 table names them.
+ * Cache a completed read for the firmware session, even if a subsequent
+ * write failed: the first write may already have changed the slot. A failed
+ * read is suppressed for this EDR interval only. Only queue pipes serialise
+ * the calls against swaps, and only the 27.2 table names them.
  */
 VISIBLE_IF_KUNIT int dcp_panel_clear_layer0_curve(struct apple_dcp *dcp)
 {
@@ -6577,12 +6604,13 @@ VISIBLE_IF_KUNIT int dcp_panel_clear_layer0_curve(struct apple_dcp *dcp)
 	u32 curve_type;
 	int ret;
 
-	if (!dcp_panel_edr_supported(dcp) || !iomfb_uses_queue(dcp) ||
-	    !dcp->v27_methods ||
+	if (dcp->panel_trc || !dcp_panel_edr_supported(dcp) ||
+	    !iomfb_uses_queue(dcp) || !dcp->v27_methods ||
 	    !dcp->v27_methods[dcpep_v27_get_block_a120].tag[0] ||
 	    READ_ONCE(dcp->panel_curve_checked))
 		return 0;
 	WRITE_ONCE(dcp->panel_curve_checked, true);
+	dcp->panel_curve_unread = true;
 
 	req = kzalloc_obj(*req);
 	resp = kzalloc_obj(*resp);
@@ -6597,6 +6625,7 @@ VISIBLE_IF_KUNIT int dcp_panel_clear_layer0_curve(struct apple_dcp *dcp)
 	if (ret)
 		goto fail;
 
+	dcp->panel_curve_unread = false;
 	curve_type = get_unaligned_le32(resp->data + 8);
 	if (get_unaligned_le32(resp->data) != DCP_IOMFB_COLOR_CURVE_VERSION ||
 	    !curve_type)
@@ -7075,9 +7104,16 @@ void iomfb_test_v13_color_state(const struct apple_dcp *dcp,
 }
 #endif
 
+static void dcp_panel_set_edr(struct apple_dcp *dcp, bool edr)
+{
+	if (!edr && dcp->panel_curve_unread)
+		WRITE_ONCE(dcp->panel_curve_checked, false);
+	WRITE_ONCE(dcp->output_edr, edr);
+}
+
 /* Follow a colour state change that dcp_edr_live() let through without a mode set. */
-static void dcp_edr_sync(struct apple_dcp *dcp, struct drm_crtc *crtc,
-			 struct drm_atomic_commit *commit)
+VISIBLE_IF_KUNIT void dcp_edr_sync(struct apple_dcp *dcp, struct drm_crtc *crtc,
+				   struct drm_atomic_commit *commit)
 {
 	bool edr;
 
@@ -7091,7 +7127,7 @@ static void dcp_edr_sync(struct apple_dcp *dcp, struct drm_crtc *crtc,
 		return;
 	dcp_v13_color_retry(dcp);
 	dev_dbg(dcp->dev, "EDR %s without a mode set\n", edr ? "on" : "off");
-	WRITE_ONCE(dcp->output_edr, edr);
+	dcp_panel_set_edr(dcp, edr);
 }
 
 /*
@@ -7931,9 +7967,8 @@ static int dcp_crtc_modeset(struct drm_crtc *crtc,
 
 	dcp_crtc_color_request(dcp, crtc, commit, &dcp->color_req);
 	dcp->pq_requested = dcp->color_req.eotf == HDMI_EOTF_SMPTE_ST2084;
-	WRITE_ONCE(dcp->output_edr,
-		   dcp->pq_requested && dcp_panel_edr_supported(dcp) &&
-		   dcp_crtc_bt2020(dcp, crtc, commit));
+	dcp_panel_set_edr(dcp, dcp->pq_requested && dcp_panel_edr_supported(dcp) &&
+			  dcp_crtc_bt2020(dcp, crtc, commit));
 	dcp->pq_requested &= dcp_hdr_output_supported(dcp);
 	if (dcp->color_req.eotf == HDMI_EOTF_TRADITIONAL_GAMMA_SDR ||
 	    !dcp_hdr_output_supported(dcp))
@@ -9125,9 +9160,9 @@ bool iomfb_apply_backlight_v27(struct apple_dcp *dcp,
 	 * Firmware 27 takes a swap with no surface of its own (a plane removed
 	 * alone, every plane off) with the brightness block idle, as macOS sends
 	 * its cursor and clear swaps. A partial update also waits: a retained
-	 * PQ surface still carries the ratio for the previous headroom.
+	 * surface may still carry the ratio for the previous headroom.
 	 */
-	if (!have_surface || iomfb_v27_retains_pq(dcp, request->swap.swap_enabled)) {
+	if (!have_surface || iomfb_v27_retains_gain(dcp, request->swap.swap_enabled)) {
 		dcp->edr_present_sdr = 0;
 		return true;
 	}
@@ -9151,6 +9186,9 @@ void iomfb_present_failed_h17p(struct apple_dcp *dcp)
 {
 	struct iomfb_transaction *transaction = dcp->iomfb.active;
 
+	if (dcp->panel_trc)
+		panel_trc_retire(dcp, false);
+
 	if (transaction && transaction->backlight_reserved) {
 		dcp_backlight_complete(dcp, transaction->backlight.sequence, false);
 		transaction->backlight_reserved = false;
@@ -9169,6 +9207,16 @@ void iomfb_present_sent_h17p(struct apple_dcp *dcp,
 			     const struct apple_dcp *peer)
 {
 	lockdep_assert_held(&dcp->iomfb.lock);
+	if (dcp->panel_trc) {
+		struct dcp_panel_trc *t = dcp->panel_trc;
+		const struct dcp_surface *p = &request->surf[0].base;
+
+		/* A cleared primary replaces the restore point. A cursor does not. */
+		t->edr_pending = false;
+		t->sent_primary = request->swap.swap_enabled & BIT(0);
+		t->sent_space = t->sent_primary && !request->surf_null[0] ?
+				panel_surface_space(p) : DCP_COLORSPACE_UNSPECIFIED;
+	}
 	dcp->iomfb.sent_swap_id = request->swap.swap_id;
 	dcp->iomfb.sent_slots = request->swap.swap_enabled & GENMASK(SWAP_SURFACES - 1, 0);
 	dcp->iomfb.sent_peer = iomfb_peer_bit_h17p(peer);
@@ -9270,6 +9318,8 @@ bool iomfb_present_complete_h17p(struct apple_dcp *dcp, u32 swap_id, bool shown)
 	lockdep_assert_held(&dcp->iomfb.lock);
 	if (dcp_is_ext26(dcp))
 		shown = true;
+	if (dcp->panel_trc && dcp->iomfb.sent_swap_id == swap_id)
+		panel_trc_retire(dcp, shown);
 	slots = shown ? iomfb_present_slots_h17p(dcp, swap_id) : 0;
 	/* Displayed on both engines of a pair (dcp_peer_frame_complete_v27()) */
 	peer = dcp->iomfb.sent_swap_id == swap_id ? dcp->iomfb.sent_peer : 0;
@@ -9699,6 +9749,9 @@ void iomfb_edr_poweroff_v27(struct apple_dcp *dcp)
 	if (!dcp || dcp->fw_compat != DCP_FIRMWARE_V_27_0 ||
 	    !dcp_has_panel(dcp))
 		return;
+	/* A late completion can follow both power-off and relight. */
+	if (dcp->panel_trc)
+		dcp_panel_curve_reset(dcp);
 	dcp->edr_restart = true;
 	WRITE_ONCE(dcp->edr_bl_off, true);
 	WRITE_ONCE(dcp->edr_ramping, false);
